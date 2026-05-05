@@ -8,6 +8,9 @@ import { registerIframeChannels } from './core/iframeChannels'
 import { serverSafeSettings } from './defaultOptions'
 import { lastConnectOptions } from './appStatus'
 import { gameAdditionalState } from './globalState'
+import { chunkGeometryCache } from './chunkGeometryCache'
+import { chunkPacketCache, CachedChunkInfo } from './chunkPacketCache'
+import { consumeReplayedChunkPacket, createReplayedChunkPacketTracker, emitReplayedMapChunk } from './chunkCacheReplay'
 
 const isWebSocketServer = (server: string | undefined) => {
   if (!server) return false
@@ -35,6 +38,7 @@ export default () => {
       registerIframeChannels()
       registerServerSettingsChannel()
       registerTypingIndicatorChannel()
+      registerChunkCacheChannel()
     })
   })
 }
@@ -661,6 +665,351 @@ const registerTypingIndicatorChannel = () => {
       gameAdditionalState.typingUsers = gameAdditionalState.typingUsers.filter(user => user.username !== username)
     }
   })
+}
+
+/**
+ * Register chunk-cache channel for server-side chunk caching protocol
+ *
+ * Protocol flow:
+ * 1. On login, client sends all cached chunks {x, z, hash} to server via "cached-chunks" message
+ * 2. For each chunk the client needs:
+ *    - If server has same hash: sends {x, z, cacheHit: true} - client uses cached map_chunk data
+ *    - If server has different/no hash: sends {x, z, hash: "..."} then the actual map_chunk packet
+ * 3. Client caches new map_chunk packets with their hash for future sessions
+ *
+ * This saves network bandwidth by not re-sending unchanged chunk data.
+ */
+const registerChunkCacheChannel = () => {
+  const CHANNEL_NAME = 'minecraft-web-client:chunk-cache'
+  const CLIENT_CHANNEL = 'minecraft-web-client:chunk-cache-client'
+
+  // Get server address for cache scoping
+  const serverAddress = lastConnectOptions.value?.server || 'unknown'
+  const cacheInitPromise = Promise.all([
+    chunkGeometryCache.init(),
+    chunkPacketCache.init()
+  ])
+  let cacheStatePromise = Promise.resolve()
+  const updateCacheServerState = async (supportsChannel: boolean) => {
+    cacheStatePromise = cacheStatePromise.then(async () => {
+      await cacheInitPromise
+      await Promise.all([
+        chunkPacketCache.setServerInfo(serverAddress, supportsChannel),
+        chunkGeometryCache.setServerSupportsChannel(supportsChannel, serverAddress)
+      ])
+    })
+    return cacheStatePromise
+  }
+
+  // Packet structure for server -> client messages
+  // Server sends either:
+  // - {x, z, cacheHit: true, hash: ""} for cache hits
+  // - {x, z, cacheHit: false, hash: "..."} before sending map_chunk
+  const serverToClientStructure = [
+    'container',
+    [
+      { name: 'x', type: 'i32' },
+      { name: 'z', type: 'i32' },
+      { name: 'cacheHit', type: 'bool' },
+      { name: 'hash', type: ['pstring', { countType: 'i16' }] }
+    ]
+  ]
+
+  // Packet structure for client -> server messages (cached chunks list)
+  // Client sends: {chunksJson: "[{x, z, hash}, ...]"}
+  const clientToServerStructure = [
+    'container',
+    [
+      { name: 'chunksJson', type: ['pstring', { countType: 'i32' }] }
+    ]
+  ]
+
+  // Track pending chunk hashes from server (for chunks we'll receive via map_chunk)
+  // Stores {hash, timestamp} to enable TTL-based cleanup
+  const pendingChunkHashes = new Map<string, { hash: string; timestamp: number }>()
+  const replayedChunkPackets = createReplayedChunkPacketTracker()
+  const PENDING_HASH_TTL = 30_000 // 30 seconds TTL for pending hashes
+
+  // Track whether server supports the channel (detected via custom_payload)
+  let serverSupportsChannel = false
+
+  // Periodic cleanup of stale pending hashes
+  const cleanupInterval = setInterval(() => {
+    const now = Date.now()
+    for (const [key, value] of pendingChunkHashes) {
+      if (now - value.timestamp > PENDING_HASH_TTL) {
+        pendingChunkHashes.delete(key)
+        console.debug(`Expired pending hash for chunk ${key}`)
+      }
+    }
+  }, 10_000) // Check every 10 seconds
+
+  // Single cleanup handler on disconnect to prevent memory leaks
+  // (combining interval cleanup and pending hashes clear)
+  bot.once('end', () => {
+    clearInterval(cleanupInterval)
+    pendingChunkHashes.clear()
+    void chunkGeometryCache.flush()
+    void chunkPacketCache.flush()
+  })
+
+  // Initialize caches with server support = false by default
+  void updateCacheServerState(false)
+
+  // Register the channel on client side
+  bot._client.registerChannel(CHANNEL_NAME, serverToClientStructure, true)
+  bot._client.registerChannel(CLIENT_CHANNEL, clientToServerStructure, true)
+
+  // Listen for server channel registration via custom_payload
+  // When server registers our channel, we know it supports chunk caching
+  bot._client.on('custom_payload' as any, async (packet: { channel: string; data: Buffer }) => {
+    // Check for minecraft:register (1.13+) or REGISTER (pre-1.13) packets
+    if (packet.channel === 'minecraft:register' || packet.channel === 'REGISTER') {
+      // Parse null-separated channel names from the data
+      const channelNames = packet.data.toString('utf8').split('\0').filter(Boolean)
+
+      if (channelNames.includes(CHANNEL_NAME)) {
+        // Server supports our channel!
+        if (!serverSupportsChannel) {
+          serverSupportsChannel = true
+          console.debug(`Server registered ${CHANNEL_NAME} channel - enabling chunk caching`)
+          await updateCacheServerState(true)
+          await sendCachedChunksList()
+        }
+      }
+    }
+  })
+
+  // Listen for server responses on our channel
+  bot._client.on(CHANNEL_NAME as any, async (data: { x: number; z: number; cacheHit: boolean; hash: string }) => {
+    // If we receive data on this channel, server definitely supports it
+    if (!serverSupportsChannel) {
+      serverSupportsChannel = true
+      await updateCacheServerState(true)
+    }
+    await cacheStatePromise
+
+    const chunkKey = `${data.x},${data.z}`
+
+    if (data.cacheHit) {
+      // Server confirmed cache hit - use our cached map_chunk data
+      console.debug(`Cache hit for chunk ${chunkKey}`)
+
+      const cached = await chunkPacketCache.get(data.x, data.z)
+      if (cached) {
+        // Emit the cached map_chunk packet as if we received it from server
+        // This simulates receiving the packet without network transfer
+        try {
+          // The packet data needs to be deserialized and emitted
+          // We emit it through the client's packet handling
+          const packetBuffer = Buffer.from(cached.packetData)
+          const deserialized = deserializeMapChunkPacket(packetBuffer)
+          // Validate deserialized packet has required fields
+          if (deserialized.x === undefined || deserialized.z === undefined) {
+            throw new Error('Invalid deserialized packet: missing x or z coordinates')
+          }
+          // Preserve the packet-event shape expected by downstream validators/listeners.
+          emitReplayedMapChunk(bot._client, replayedChunkPackets, deserialized, packetBuffer)
+          console.debug(`Emitted cached map_chunk for ${chunkKey}`)
+        } catch (error) {
+          console.warn(`Cache corrupt for ${chunkKey}:`, error)
+          // Invalidate and request fresh chunk from server
+          await chunkPacketCache.invalidate(data.x, data.z)
+          requestChunkResend(data.x, data.z)
+        }
+      } else {
+        // Cache miss despite server thinking we have it - request resend
+        console.warn(`Cache miss for ${chunkKey} - requesting resend`)
+        await chunkPacketCache.invalidate(data.x, data.z)
+        requestChunkResend(data.x, data.z)
+      }
+    } else if (data.hash) {
+      // Server will send map_chunk next - store hash for caching with timestamp
+      pendingChunkHashes.set(chunkKey, { hash: data.hash, timestamp: Date.now() })
+      console.debug(`Expecting map_chunk for ${chunkKey} with hash ${data.hash}`)
+    }
+  })
+
+  // Intercept map_chunk packets to cache them
+  bot._client.on('packet', async (packetData: any, meta: { name: string }) => {
+    if (meta.name !== 'map_chunk') return
+    await cacheStatePromise
+
+    if (consumeReplayedChunkPacket(replayedChunkPackets, packetData)) {
+      return
+    }
+
+    const chunkKey = `${packetData.x},${packetData.z}`
+    const pending = pendingChunkHashes.get(chunkKey)
+
+    if (pending) {
+      // We have a hash from the server - cache this chunk
+      pendingChunkHashes.delete(chunkKey)
+
+      try {
+        // Serialize the packet data for caching
+        const serialized = serializeMapChunkPacket(packetData)
+        await chunkPacketCache.set(packetData.x, packetData.z, serialized, pending.hash)
+        console.debug(`Cached map_chunk for ${chunkKey} with hash ${pending.hash}`)
+      } catch (error) {
+        console.warn(`Failed to cache chunk ${chunkKey}:`, error)
+      }
+    } else {
+      // No pending hash - server doesn't support caching for this chunk
+      // or this is a chunk update, compute hash and cache anyway for next session
+      try {
+        const serialized = serializeMapChunkPacket(packetData)
+        const hash = chunkPacketCache.computePacketHash(serialized)
+        await chunkPacketCache.set(packetData.x, packetData.z, serialized, hash)
+      } catch (error) {
+        // Silently fail - caching is optional
+      }
+    }
+  })
+
+  console.debug(`Registered ${CHANNEL_NAME} channel - waiting for server registration`)
+
+  /**
+   * Request the server to resend a chunk when cache recovery fails
+   * Sends an updated cache list without the failed chunk
+   */
+  function requestChunkResend (x: number, z: number): void {
+    console.debug(`Requesting resend for chunk ${x},${z}`)
+    // Send an empty cache entry for this chunk to force server to resend
+    // The server will see we don't have this chunk and send it fresh
+    try {
+      const resendRequest = JSON.stringify([{ x, z, hash: '' }])
+      bot._client.writeChannel(CLIENT_CHANNEL, { chunksJson: resendRequest })
+    } catch (error) {
+      console.warn(`Failed to request chunk resend for ${x},${z}:`, error)
+    }
+  }
+
+  /**
+   * Send list of all cached chunks to server on login
+   */
+  async function sendCachedChunksList (): Promise<void> {
+    try {
+      await cacheStatePromise
+      const cachedChunks = await chunkPacketCache.getCachedChunksInfo()
+
+      if (cachedChunks.length === 0) {
+        console.debug('No cached chunks to send to server')
+        return
+      }
+
+      // Send as JSON array
+      const chunksJson = JSON.stringify(cachedChunks)
+
+      bot._client.writeChannel(CLIENT_CHANNEL, { chunksJson })
+      console.debug(`Sent ${cachedChunks.length} cached chunk hashes to server`)
+    } catch (error) {
+      console.warn('Failed to send cached chunks list:', error)
+    }
+  }
+}
+
+/**
+ * Serialize a map_chunk packet to ArrayBuffer for caching
+ * Handles all version-specific fields by serializing the entire packet
+ */
+function serializeMapChunkPacket (packet: any): ArrayBuffer {
+  const json = JSON.stringify(serializeBinaryValue(packet))
+  const encoder = new TextEncoder()
+  const encoded = encoder.encode(json)
+  // Ensure proper ArrayBuffer bounds (TextEncoder always returns offset 0, but be safe)
+  return encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength)
+}
+
+/**
+ * Deserialize a cached map_chunk packet from ArrayBuffer
+ * Reconstructs buffer and typed array fields
+ */
+function deserializeMapChunkPacket (buffer: Buffer): any {
+  const decoder = new TextDecoder()
+  const json = decoder.decode(buffer)
+  return deserializeBinaryValue(JSON.parse(json))
+}
+
+function serializeBinaryValue (value: any, seen = new WeakSet<object>()): any {
+  if (value === undefined) return { __type: 'undefined' }
+  if (value === null || typeof value !== 'object') return value
+
+  if (Buffer.isBuffer(value)) {
+    return { __type: 'buffer', data: [...value] }
+  }
+
+  if (value instanceof ArrayBuffer) {
+    return { __type: 'buffer', data: [...new Uint8Array(value)] }
+  }
+
+  if (ArrayBuffer.isView(value)) {
+    if (value instanceof DataView) {
+      return { __type: 'buffer', data: [...new Uint8Array(value.buffer, value.byteOffset, value.byteLength)] }
+    }
+
+    return {
+      __type: 'typedArray',
+      arrayType: value.constructor.name,
+      data: [...value as any]
+    }
+  }
+
+  if (seen.has(value)) {
+    throw new Error('Cannot serialize cyclic map_chunk packet data')
+  }
+
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      return value.map(entry => serializeBinaryValue(entry, seen))
+    }
+
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [key, serializeBinaryValue(entry, seen)])
+    )
+  } finally {
+    seen.delete(value)
+  }
+}
+
+function deserializeBinaryValue (value: any): any {
+  if (value === null || typeof value !== 'object') return value
+
+  if (value.__type === 'undefined') return undefined
+  if (value.__type === 'buffer') return Buffer.from(value.data)
+  if (value.__type === 'typedArray') {
+    const TypedArrayConstructor = getTypedArrayConstructor(value.arrayType)
+    return new TypedArrayConstructor(value.data)
+  }
+
+  if (Array.isArray(value)) {
+    return value.map(entry => deserializeBinaryValue(entry))
+  }
+
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, deserializeBinaryValue(entry)])
+  )
+}
+
+/**
+ * Get the typed array constructor by name
+ */
+function getTypedArrayConstructor (name: string): any {
+  const constructors: Record<string, any> = {
+    Int8Array,
+    Uint8Array,
+    Uint8ClampedArray,
+    Int16Array,
+    Uint16Array,
+    Int32Array,
+    Uint32Array,
+    Float32Array,
+    Float64Array,
+    BigInt64Array,
+    BigUint64Array
+  }
+  return constructors[name] || Uint8Array
 }
 
 function getCurrentTopDomain (): string {
