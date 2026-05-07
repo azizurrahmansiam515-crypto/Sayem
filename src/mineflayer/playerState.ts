@@ -1,7 +1,7 @@
-import { HandItemBlock } from 'renderer/viewer/three/holdingBlock'
-import { getInitialPlayerState, getPlayerStateUtils, PlayerStateReactive, PlayerStateRenderer, PlayerStateUtils } from 'renderer/viewer/lib/basePlayerState'
+import { getInitialPlayerState, getPlayerStateUtils, PlayerStateReactive, PlayerStateRenderer, PlayerStateUtils } from 'minecraft-renderer/src/playerState/playerState'
 import { subscribe } from 'valtio'
 import { subscribeKey } from 'valtio/utils'
+import { HandItemBlock } from 'minecraft-renderer/src/playerState/types'
 import { gameAdditionalState } from '../globalState'
 import { options } from '../optionsStorage'
 
@@ -42,9 +42,13 @@ export class PlayerStateControllerMain {
 
   private botCreated () {
     console.log('bot created & plugins injected')
-    this.reactive = getInitialPlayerState()
-    this.reactive.perspective = options.defaultPerspective
+
+    this.reactive = appViewer.playerState.reactive
     this.utils = getPlayerStateUtils(this.reactive)
+
+    const fresh = getInitialPlayerState()
+    Object.assign(this.reactive, fresh)
+    this.reactive.perspective = options.defaultPerspective
     this.onBotCreatedOrGameJoined()
 
     const handleDimensionData = (data) => {
@@ -91,6 +95,7 @@ export class PlayerStateControllerMain {
     bot.on('physicsTick', () => {
       if (this.isUsingItem) this.reactive.itemUsageTicks++
       updateSneakingOrFlying()
+      this.updateWalkDistAndBob()
     })
     // todo move from gameAdditionalState to reactive directly
     subscribeKey(gameAdditionalState, 'isSneaking', () => {
@@ -110,7 +115,7 @@ export class PlayerStateControllerMain {
     this.reactive.gameMode = bot.game?.gameMode
 
     customEvents.on('gameLoaded', () => {
-      this.reactive.team = bot.teamMap[bot.username]
+      this.reactive.team = bot.teamMap[bot.username] as any
     })
 
     this.watchReactive()
@@ -148,6 +153,27 @@ export class PlayerStateControllerMain {
     } else {
       this.reactive.movementState = 'NOT_MOVING'
     }
+  }
+
+  private updateWalkDistAndBob () {
+    if (!bot?.entity || this.disableStateUpdates) return
+
+    const { velocity } = bot.entity
+    const horizontalDist = Math.hypot(velocity.x, velocity.z)
+
+    // Save previous values for interpolation
+    this.reactive.prevWalkDist = this.reactive.walkDist
+    this.reactive.prevBob = this.reactive.bob
+
+    // Accumulate walk distance with dampening factor
+    this.reactive.walkDist += horizontalDist * 0.6
+
+    // Smooth bob amplitude — vanilla: onGround && !isDeadOrDying && !isSwimming
+    // isSwimming = sprinting + in water (not just touching water)
+    const isSwimming = bot.controlState.sprint && this.reactive.inWater
+    const isDeadOrDying = (bot.entity.health ?? 20) <= 0
+    const bobTarget = (bot.entity.onGround && !isDeadOrDying && !isSwimming) ? Math.min(0.1, horizontalDist) : 0
+    this.reactive.bob += (bobTarget - this.reactive.bob) * 0.4
   }
 
   // #region Held Item State
